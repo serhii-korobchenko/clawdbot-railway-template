@@ -158,6 +158,8 @@ def parse_refresh_report(report,*,expected_event_id=None,expected_baseline_proba
         if rp not in ALLOWED_PROBABILITIES:raise RefreshParseError(f"recommended_probability {rp}% is not an allowed PROROK probability value")
         expected_band,expected_label=_scale(rp)
         if band!=expected_band:raise RefreshParseError(f"recommended_band does not match recommended_probability; expected {expected_band}")
+        # Normalize only the known equivalent label, after validating the numeric band.
+        if band=="10-20%" and label=="Низька ймовірність":label=expected_label
         if label!=expected_label:raise RefreshParseError(f"recommended_label does not match recommended_probability; expected {expected_label}")
         expected_delta=rp-baseline
         if delta!=expected_delta:raise RefreshParseError(f"probability_delta must equal recommended_probability - baseline_probability ({expected_delta})")

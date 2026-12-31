@@ -306,3 +306,49 @@ def test_non_grid_baseline_is_allowed_with_grid_recommendation() -> None:
     assert result.recommended_band == "10-20%"
     assert result.category_transition is False
 
+
+
+def _low_probability_report(label: str) -> str:
+    return (
+        POSITIVE_REPORT
+        .replace("baseline_probability: 60%", "baseline_probability: 15%")
+        .replace("recommended_probability: 65%", "recommended_probability: 10%")
+        .replace("recommended_band: 55-75%", "recommended_band: 10-20%")
+        .replace("recommended_label: Ймовірно", f"recommended_label: {label}")
+        .replace("change_from_baseline: increase", "change_from_baseline: decrease")
+        .replace("probability_delta: 5", "probability_delta: -5")
+        .replace("net_evidence_direction: positive", "net_evidence_direction: negative")
+    )
+
+
+@pytest.mark.parametrize("label", ["Ймовірність низька", "Низька ймовірність"])
+def test_low_probability_equivalent_labels_are_canonicalized(label: str) -> None:
+    result = parse_refresh_report(_low_probability_report(label))
+    assert result.recommended_probability == 10
+    assert result.recommended_band == "10-20%"
+    assert result.recommended_label == "Ймовірність низька"
+    assert result.event_result_fields()["recommended_label"] == "Ймовірність низька"
+    assert result.new_evidence_count == 2
+    assert result.do_not_write is True
+
+
+@pytest.mark.parametrize("label", ["Висока ймовірність", "n/a"])
+def test_incorrect_low_probability_labels_still_fail_closed(label: str) -> None:
+    with pytest.raises(RefreshParseError, match="recommended_label does not match"):
+        parse_refresh_report(_low_probability_report(label))
+
+
+def test_low_probability_alias_does_not_bypass_numeric_band_validation() -> None:
+    report = _low_probability_report("Низька ймовірність").replace(
+        "recommended_band: 10-20%", "recommended_band: 25-35%"
+    )
+    with pytest.raises(RefreshParseError, match="recommended_band does not match"):
+        parse_refresh_report(report)
+
+
+def test_low_probability_alias_is_rejected_in_other_band() -> None:
+    report = POSITIVE_REPORT.replace(
+        "recommended_label: Ймовірно", "recommended_label: Низька ймовірність"
+    )
+    with pytest.raises(RefreshParseError, match="recommended_label does not match"):
+        parse_refresh_report(report)
