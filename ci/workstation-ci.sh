@@ -137,6 +137,10 @@ run_ci() {
       tests/test_prorok_daily_status.py \
       tests/test_prorok_candidate_force.py \
       tests/test_prorok_temporal_gate.py || { code=$?; if [[ "$code" == 1 ]]; then exit 10; else exit 20; fi; }
+    if [[ -f ci/test_deployment_controller.py ]]; then
+      "$PY" -m compileall -q ci || exit 10
+      "$PY" ci/test_deployment_controller.py || exit 10
+    fi
   ' ci-worker "$work" 2>&1 | tee "$result/run.log"
   local codes=("${PIPESTATUS[@]}")
   set -e
