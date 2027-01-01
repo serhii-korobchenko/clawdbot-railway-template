@@ -6,6 +6,7 @@ REPO=serhii-korobchenko/clawdbot-railway-template
 BRANCH=feature/prorok-candidate-quarantine-v3
 RUNNER=ci-runner
 RESULTS=/workspace/openclaw-ci/results
+CONTEXT=openclaw/workstation-ci
 die() { echo "CI ERROR: $*" >&2; exit 1; }
 require_controller() {
   [[ $(id -un) == dev && $(id -u) == 10001 ]] || die 'Run as Workstation dev (UID 10001)'
@@ -41,38 +42,72 @@ bootstrap() {
   echo 'CI bootstrap: PASS'
   echo "runner_uid=$(id -u "$RUNNER") workspace_mode=$(stat -c %a /workspace)"
 }
+publish_status() {
+  local state=$1 description=$2 actual
+  STATUS_ID=''; STATUS_VERIFIED=0
+  STATUS_ID=$(timeout --kill-after=5s 60s gh api --method POST "repos/$REPO/statuses/$target_sha" -f "state=$state" -f "context=$CONTEXT" -f "description=$description" --jq .id) || return 1
+  [[ "$STATUS_ID" =~ ^[0-9]+$ ]] || return 1
+  actual=$(timeout --kill-after=5s 60s gh api "repos/$REPO/commits/$target_sha/status?per_page=100" --jq '.sha as $sha | .statuses[] | select(.context == "openclaw/workstation-ci") | [$sha,.id,.state] | @tsv') || return 1
+  [[ "$actual" == "$(printf '%s\t%s\t%s' "$target_sha" "$STATUS_ID" "$state")" ]] || return 1
+  STATUS_VERIFIED=1
+  echo "GitHub status: $state id=$STATUS_ID context=$CONTEXT"
+}
+record_result() {
+  local state=$1 rc=$2
+  printf 'repo=%s\nbranch=%s\nsha=%s\nstate=%s\nexit_code=%s\nstatus_context=%s\nstatus_id=%s\nstatus_verified=%s\nupdated_utc=%s\n' "$REPO" "$BRANCH" "$target_sha" "$state" "$rc" "$CONTEXT" "$STATUS_ID" "$STATUS_VERIFIED" "$(date -u +%FT%TZ)" > "$result/result.env.tmp" || return 1
+  mv "$result/result.env.tmp" "$result/result.env"
+}
+cleanup() {
+  if [[ -n "$work" && "$work" =~ ^/var/tmp/openclaw-ci\.[[:alnum:]]{8}$ ]]; then sudo -n rm -rf -- "$work" || return 1; work=''; fi
+  if [[ -n "$stage" && "$stage" =~ ^/workspace/openclaw-ci/\.fetch\.[[:alnum:]]{8}$ ]]; then rm -rf -- "$stage" || return 1; stage=''; fi
+}
+on_ci_exit() {
+  local rc=$?
+  trap - EXIT INT TERM
+  set +e
+  if [[ "$rc" == 0 ]]; then rc=1; fi
+  cleanup || echo 'CI ERROR: cleanup failed' >&2
+  if [[ -n "$result" ]]; then
+    STATUS_ID=''; STATUS_VERIFIED=0
+    if [[ "$publish_attempted" == 1 ]]; then publish_status error 'CI infrastructure or status publication failed' || echo 'CI ERROR: could not verify error status' >&2; fi
+    record_result error "$rc" || echo 'CI ERROR: could not persist result' >&2
+  fi
+  echo "CI state: error (exit=$rc)" >&2
+  exit "$rc"
+}
 run_ci() {
-  local sha=$1
-  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die 'Provide an exact, lowercase 40-character commit SHA'
+  target_sha=$1
+  [[ "$target_sha" =~ ^[0-9a-f]{40}$ ]] || die 'Provide an exact, lowercase 40-character commit SHA'
   require_controller
-  check_isolation
   [[ -d "$RESULTS" ]] || die 'Run bootstrap first'
   exec 9>"$RESULTS/.lock"
   flock -n 9 || die 'Another CI run is active'
-  stage=''; work=''; local result='' rc=1
-  cleanup() {
-    if [[ -n "$work" && "$work" =~ ^/var/tmp/openclaw-ci\.[[:alnum:]]{8}$ ]]; then sudo -n rm -rf -- "$work"; fi
-    if [[ -n "$stage" && "$stage" =~ ^/workspace/openclaw-ci/\.fetch\.[[:alnum:]]{8}$ ]]; then rm -rf -- "$stage"; fi
-  }
-  # Keep staging paths available to the EXIT trap and clean explicitly on success.
-  trap 'cleanup' EXIT
-  result=$(mktemp -d "$RESULTS/run-$(date -u +%Y%m%dT%H%M%SZ)-$sha-XXXXXXXX")
-  stage=$(mktemp -d /workspace/openclaw-ci/.fetch.XXXXXXXX)
-  printf 'repo=%s\nbranch=%s\nsha=%s\nstate=pending\n' "$REPO" "$BRANCH" "$sha" > "$result/result.env"
-  echo "CI SHA: $sha"
+  stage=''; work=''; result=''; publish_attempted=0; STATUS_ID=''; STATUS_VERIFIED=0
+  trap on_ci_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  result=$(mktemp -d "$RESULTS/run-$(date -u +%Y%m%dT%H%M%SZ)-$target_sha-XXXXXXXX")
+  record_result pending 0
+  echo "CI SHA: $target_sha"
   echo "CI results: $result"
+  publish_attempted=1
+  publish_status pending 'Workstation CI running' || die 'Cannot publish and verify pending status'
+  record_result pending 0
+  check_isolation
+  stage=$(mktemp -d /workspace/openclaw-ci/.fetch.XXXXXXXX)
   git -C "$stage" init -q
   git -C "$stage" remote add origin "https://github.com/$REPO.git"
-  git -C "$stage" -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin "$sha"
-  [[ $(git -C "$stage" rev-parse FETCH_HEAD) == "$sha" ]] || die 'Fetched SHA mismatch'
-  git -C "$stage" archive --format=tar "$sha" > "$stage/source.tar"
+  git -C "$stage" -c credential.helper= -c 'credential.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin "$target_sha"
+  [[ $(git -C "$stage" rev-parse FETCH_HEAD) == "$target_sha" ]] || die 'Fetched SHA mismatch'
+  git -C "$stage" archive --format=tar "$target_sha" > "$stage/source.tar"
   work=$(sudo -n mktemp -d /var/tmp/openclaw-ci.XXXXXXXX)
   sudo -n chgrp "$RUNNER" "$work"
   sudo -n chmod 0710 "$work"
   sudo -n install -d -m 0700 -o "$RUNNER" -g "$RUNNER" "$work/job" "$work/job/home" "$work/job/src"
   sudo -n install -m 0440 -o root -g "$RUNNER" "$stage/source.tar" "$work/source.tar"
   # The target source, pip and tests are all executed without sudo or controller credentials.
-  if sudo -n timeout --kill-after=15s 900s setpriv --reuid="$(id -u "$RUNNER")" --regid="$(id -g "$RUNNER")" --clear-groups --no-new-privs /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work/job/home" LANG=C.UTF-8 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 /bin/bash --noprofile --norc -c '
+  set +e
+  sudo -n timeout --kill-after=15s 900s setpriv --reuid="$(id -u "$RUNNER")" --regid="$(id -g "$RUNNER")" --clear-groups --no-new-privs /usr/bin/env -i PATH=/usr/bin:/bin HOME="$work/job/home" LANG=C.UTF-8 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1 /bin/bash --noprofile --norc -c '
     set -Eeuo pipefail
     umask 077
     cd "$1/job/src"
@@ -85,8 +120,8 @@ run_ci() {
     PY="$1/job/venv/bin/python"
     "$PY" -m pip install --no-cache-dir -r requirements-test.txt
     "$PY" -m pytest --version
-    "$PY" -m compileall -q prorok tests
-    node --check prorok_telegram/src/index.js
+    "$PY" -m compileall -q prorok tests || exit 10
+    node --check prorok_telegram/src/index.js || exit 10
     "$PY" -m pytest -q \
       tests/test_prorok_evidence_recommendation.py \
       tests/test_prorok_evidence_recommendation_backend.py \
@@ -101,15 +136,17 @@ run_ci() {
       tests/test_prorok_telegram_history_ui.py \
       tests/test_prorok_daily_status.py \
       tests/test_prorok_candidate_force.py \
-      tests/test_prorok_temporal_gate.py
-  ' ci-worker "$work" 2>&1 | tee "$result/run.log"; then rc=0; else rc=$?; fi
-  local state=failure
-  if [[ "$rc" == 0 ]]; then state=success; fi
-  printf 'repo=%s\nbranch=%s\nsha=%s\nstate=%s\nexit_code=%s\nfinished_utc=%s\n' "$REPO" "$BRANCH" "$sha" "$state" "$rc" "$(date -u +%FT%TZ)" > "$result/result.env.tmp"
-  mv "$result/result.env.tmp" "$result/result.env"
+      tests/test_prorok_temporal_gate.py || { code=$?; if [[ "$code" == 1 ]]; then exit 10; else exit 20; fi; }
+  ' ci-worker "$work" 2>&1 | tee "$result/run.log"
+  local codes=("${PIPESTATUS[@]}")
+  set -e
+  local rc=${codes[0]} state=error description="CI infrastructure failed"
+  if [[ "${codes[1]}" != 0 ]]; then rc=${codes[1]}; elif [[ "$rc" == 0 ]]; then state=success; description="All regression and syntax checks passed"; elif [[ "$rc" == 10 ]]; then state=failure; description="Regression or syntax checks failed"; fi
+  cleanup || die 'CI cleanup failed'
+  publish_status "$state" "$description" || die 'Cannot publish and verify final status'
+  record_result "$state" "$rc"
   echo "CI state: $state (exit=$rc)"
-  cleanup
-  trap - EXIT
+  trap - EXIT INT TERM
   return "$rc"
 }
 case "${1:-}" in
