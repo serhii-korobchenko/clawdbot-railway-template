@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Read-only production deployment eligibility check; never deploys anything."""
+"""SHA-bound production deployment controller. Read-only unless explicitly approved."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
 import re
 import stat
 import subprocess
+import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 REPO = "serhii-korobchenko/clawdbot-railway-template"
@@ -21,6 +25,7 @@ SERVICES = {
 WORKSPACE = Path("/workspace")
 REPO_PATH = WORKSPACE / "repos/clawdbot-railway-template"
 RESULTS = WORKSPACE / "openclaw-ci/results"
+DEPLOYMENTS = WORKSPACE / "openclaw-ci/deployments"
 
 
 class GateError(Exception):
@@ -136,14 +141,20 @@ def check_railway(target):
     if source.get("branch") is not None:
         require(source["branch"] == BRANCH, "Railway source branch mismatch")
     latest = service.get("latestDeployment") or {}
+    domains = (service.get("domains") or {}).get("serviceDomains") or []
+    hosts = sorted({d["domain"] for d in domains if isinstance(d, dict)
+                    and re.fullmatch(r"[a-z0-9-]+\.up\.railway\.app", d.get("domain") or "")})
+    health_url = f"https://{hosts[0]}/setup/healthz" if target == "runtime" and len(hosts) == 1 else None
     return {
         "service": name, "service_id": sid, "source_branch": source.get("branch"),
         "previous_deployment_id": latest.get("id"), "previous_state": latest.get("status"),
         "previous_sha": (latest.get("meta") or {}).get("commitHash"),
+        "runtime_health_url": health_url,
     }
 
 
-def check(sha, target):
+@contextmanager
+def locked_check(sha, target):
     require(re.fullmatch(r"[0-9a-f]{40}", sha), "Exact lowercase 40-character SHA required")
     require(os.getuid() == 10001, "Gate must run as Workstation dev")
     private_path(WORKSPACE, True)
@@ -160,7 +171,7 @@ def check(sha, target):
         # Recheck the mutable branch and status after the Railway read.
         status_id2, run2 = check_github(sha)
         require((status_id, run) == (status_id2, run2), "CI evidence changed during gate")
-        return {
+        yield {
             "eligible": True, "deployment_authorized": False, "deployed": False,
             "repo": REPO, "branch": BRANCH, "sha": sha, "status_context": CONTEXT,
             "status_id": status_id, "ci_run": run, "project_id": PROJECT,
@@ -168,19 +179,164 @@ def check(sha, target):
         }
 
 
+def check(sha, target):
+    with locked_check(sha, target) as evidence:
+        return evidence
+
+
+def uuid_like(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", value))
+
+
+def journal_path(sha, target):
+    return DEPLOYMENTS / f"{sha}-{target}.json"
+
+
+def fsync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create_journal(path, data):
+    DEPLOYMENTS.mkdir(mode=0o700, exist_ok=True)
+    private_path(DEPLOYMENTS, True)
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise GateError("Deployment journal already exists; reconcile prior request, do not retry") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        json.dump(data, out)
+        out.flush()
+        os.fsync(out.fileno())
+    fsync_directory(DEPLOYMENTS)
+
+
+def update_journal(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=DEPLOYMENTS,
+                                     prefix=".journal-", delete=False) as out:
+        tmp = Path(out.name)
+        json.dump(data, out)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
+    fsync_directory(DEPLOYMENTS)
+
+
+def execute(sha, target, approval):
+    sid, _ = SERVICES[target]
+    require(approval == f"deploy:{sha}:{sid}",
+            "Explicit approval for this exact SHA and service ID required")
+    with locked_check(sha, target) as evidence:
+        path = journal_path(sha, target)
+        record = {**evidence, "target": target, "request_state": "requesting",
+                  "deployment_authorized": True}
+        create_journal(path, record)
+        # Never retry a mutation with unknown outcome. A preexisting journal blocks it.
+        mutation = (
+            "mutation($serviceId: String!, $environmentId: String!, $commitSha: String!) {"
+            " serviceInstanceDeployV2(serviceId: $serviceId, environmentId: $environmentId,"
+            " commitSha: $commitSha) }"
+        )
+        try:
+            response = query("Railway deployment mutation", [
+                "railway", "api", mutation, "--raw-var", f"serviceId={sid}",
+                "--raw-var", f"environmentId={ENVIRONMENT}", "--raw-var",
+                f"commitSha={sha}", "--compact",
+            ], REPO_PATH)
+            require(not response.get("errors"), "Railway returned GraphQL errors")
+            deployment_id = response.get("data", {}).get("serviceInstanceDeployV2")
+            require(uuid_like(deployment_id), "No valid deployment ID returned")
+            record.update(request_state="submitted", deployment_id=deployment_id)
+            update_journal(path, record)
+        except (GateError, OSError, KeyError, TypeError, ValueError) as exc:
+            record.update(request_state="unknown")
+            try:
+                update_journal(path, record)
+            except OSError:
+                pass
+            raise GateError("Deployment outcome uncertain; reconcile Railway before any retry") from exc
+        # API acknowledgement is not a successful deployment.
+        return record
+
+
+def verify(sha, target):
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "Exact lowercase 40-character SHA required")
+    require(os.getuid() == 10001, "Controller must run as Workstation dev")
+    private_path(WORKSPACE, True)
+    private_path(DEPLOYMENTS, True)
+    path = journal_path(sha, target)
+    private_path(path)
+    record = json.loads(path.read_text(encoding="utf-8"))
+    sid, name = SERVICES[target]
+    require(record.get("request_state") == "submitted" and record.get("sha") == sha
+            and record.get("target") == target and record.get("service_id") == sid
+            and record.get("environment_id") == ENVIRONMENT
+            and record.get("project_id") == PROJECT, "Deployment journal mismatch")
+    deployment_id = record.get("deployment_id")
+    require(uuid_like(deployment_id), "Invalid journal deployment ID")
+    mapping = check_railway(target)
+    response = query("Railway deployment verification", [
+        "railway", "api", "query($id: String!) { deployment(id: $id) { id status } }",
+        "--raw-var", f"id={deployment_id}", "--compact",
+    ], REPO_PATH)
+    require(not response.get("errors"), "Railway verification query returned errors")
+    deployment = response.get("data", {}).get("deployment") or {}
+    require(deployment.get("id") == deployment_id, "Deployment ID mismatch")
+    matched = (mapping["previous_deployment_id"] == deployment_id
+               and mapping["previous_sha"] == sha)
+    running = (deployment.get("status") == "SUCCESS"
+               and mapping["previous_state"] == "SUCCESS" and matched)
+    health = "not_checked"
+    if running and target == "runtime":
+        url = mapping.get("runtime_health_url")
+        if url:
+            try:
+                with urllib.request.urlopen(url, timeout=10) as resp:
+                    health = "pass" if resp.status == 200 and resp.geturl() == url else "fail"
+            except (OSError, urllib.error.URLError):
+                health = "fail"
+        else:
+            health = "no_unique_runtime_domain"
+    elif running:
+        health = "not_configured"
+    verified = running and health == "pass"
+    return {"sha": sha, "service": name, "service_id": sid, "deployment_id": deployment_id,
+            "status": deployment.get("status"), "latest_matches_sha_and_id": matched,
+            "deployment_verified": running, "health": health, "verified": verified}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sha")
     parser.add_argument("target", choices=tuple(SERVICES))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="Submit a production deployment")
+    mode.add_argument("--verify", action="store_true", help="Check submitted deployment")
+    parser.add_argument("--approval", help="Exact SHA/service-specific production approval")
     args = parser.parse_args()
     try:
+        if args.execute:
+            evidence = execute(args.sha, args.target, args.approval)
+            print("DEPLOYMENT SUBMITTED (not yet verified)")
+            print(json.dumps(evidence, ensure_ascii=False))
+            return 0
+        require(args.approval is None, "Approval is only valid with --execute")
+        if args.verify:
+            evidence = verify(args.sha, args.target)
+            print("DEPLOYMENT VERIFIED" if evidence["verified"] else "DEPLOYMENT NOT FULLY VERIFIED")
+            print(json.dumps(evidence, ensure_ascii=False))
+            return 0 if evidence["verified"] else 2
         evidence = check(args.sha, args.target)
+        print("GATE ELIGIBLE (read-only; separate deployment approval required)")
+        print(json.dumps(evidence, ensure_ascii=False))
+        return 0
     except (GateError, OSError, KeyError, TypeError, ValueError) as exc:
         print(f"GATE REJECTED: {exc}")
         return 1
-    print("GATE ELIGIBLE (read-only; separate deployment approval required)")
-    print(json.dumps(evidence, ensure_ascii=False))
-    return 0
 
 
 if __name__ == "__main__":
