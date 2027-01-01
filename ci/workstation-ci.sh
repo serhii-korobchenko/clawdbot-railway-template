@@ -14,6 +14,8 @@ require_controller() {
 }
 check_isolation() {
   [[ $(id -u "$RUNNER") != 0 ]] || die 'Runner must not be root'
+  [[ $(sudo -n -u "$RUNNER" -- id -u) == $(id -u "$RUNNER") ]] || die 'Runner UID verification failed'
+  if sudo -n -- sudo -l -U "$RUNNER" >/dev/null 2>&1; then die 'Runner has sudo permissions'; fi
   [[ $(id -Gn "$RUNNER") == "$RUNNER" ]] || die 'Unexpected runner groups'
   [[ $(getent passwd "$RUNNER" | cut -d: -f7) == /usr/sbin/nologin ]] || die 'Unexpected runner shell'
   if sudo -n -u "$RUNNER" -- test -x /workspace; then die 'Runner can traverse workspace'; fi
@@ -49,7 +51,7 @@ run_ci() {
     if [[ -n "$work" && "$work" =~ ^/var/tmp/openclaw-ci\.[[:alnum:]]{8}$ ]]; then sudo -n rm -rf -- "$work"; fi
     if [[ -n "$stage" && "$stage" =~ ^/workspace/openclaw-ci/\.fetch\.[[:alnum:]]{8}$ ]]; then rm -rf -- "$stage"; fi
   }
-  # EXIT trap uses global scope after run_ci returns; clean explicitly on success.
+  # Keep staging paths available to the EXIT trap and clean explicitly on success.
   trap 'cleanup' EXIT
   result=$(mktemp -d "$RESULTS/run-$(date -u +%Y%m%dT%H%M%SZ)-$sha-XXXXXXXX")
   stage=$(mktemp -d /workspace/openclaw-ci/.fetch.XXXXXXXX)
