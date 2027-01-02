@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { promisify } from "node:util";
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { registerDigestControls } from "./digest_ui.js";
 import {
   candidatePage,
   candidateRoute,
@@ -2660,6 +2661,7 @@ export default definePluginEntry({
   name: "PROROK Telegram Control UI",
   description: "Deterministic native Telegram control surface for PROROK.",
   register(api) {
+    registerDigestControls(api);
     api.registerCommand({
       name: "prorok",
       description: "Open the PROROK control menu.",

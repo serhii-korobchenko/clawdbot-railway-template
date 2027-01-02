@@ -137,6 +137,11 @@ run_ci() {
       tests/test_prorok_daily_status.py \
       tests/test_prorok_candidate_force.py \
       tests/test_prorok_temporal_gate.py || { code=$?; if [[ "$code" == 1 ]]; then exit 10; else exit 20; fi; }
+    if [[ -f tests/test_digest_schedule.py ]]; then
+      "$PY" -m unittest discover -s tests -p test_digest_schedule.py || exit 10
+      node --check prorok_telegram/src/digest_ui.js || exit 10
+      node --test prorok_telegram/tests/digest_ui.test.js || exit 10
+    fi
     if [[ -f ci/test_deployment_controller.py ]]; then
       "$PY" -m compileall -q ci || exit 10
       "$PY" ci/test_deployment_controller.py || exit 10
